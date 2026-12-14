@@ -48,10 +48,13 @@ expect = {
     "robosuite": "1.4.1",
     "mujoco": "3.9.0",
     "bddl": "1.0.1",
+    "numba": "0.59.1",
+    "future": "0.18.2",
 }
-import google.protobuf as _pb
 for mod, want in expect.items():
     got = "4.21.6" if mod == "protobuf" else ver(mod)
+    if mod == "torch" and got:
+        got = got.split("+")[0]   # PyPI 的 Linux wheel 是 2.2.0+cu121
     if got is None:
         continue
     flag = "ok " if got == want else "! "
