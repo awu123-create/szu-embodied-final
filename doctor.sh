@@ -20,7 +20,7 @@ export PYTHONPATH="$ROOT/LIBERO"
 export LIBERO_CONFIG_PATH="$ROOT/.libero"
 
 "$PY" - "$ROOT" <<'PY'
-import inspect, os, sys
+import inspect, json, os, sys
 
 root = sys.argv[1]
 
@@ -85,14 +85,36 @@ try:
 except Exception as e:
     bad.append(f"torch cuda: {e}")
 
-# VLA-Cache 的缓存逻辑改在 fork 版 transformers 的 DynamicCache 里，
-# 装成官方版不会报错，只会静默失效 —— 所以必须查源码。
+# VLA-Cache 的缓存逻辑改在 fork 版 transformers 的 DynamicCache 里。
+# 只查版本号或 cache_position 字符串不够：官方版也可能包含同名参数。
+# 同时核对 pip 的 VCS 来源、固定 commit 和跨帧覆盖缓存所需的 index_copy_ 实现。
+EXPECTED_TRANSFORMERS_URL = "https://github.com/siyuhsu/transformers"
+EXPECTED_TRANSFORMERS_COMMIT = "2302fce58afa3a4f8461625b1394f9e9c8a7f1ea"
 try:
     import transformers
     from transformers.cache_utils import DynamicCache
-    print(f"ok transformers        {transformers.__version__}")
-    if "cache_position" not in inspect.getsource(DynamicCache):
-        bad.append(f"transformers {transformers.__version__} 不是 vla-cache fork")
+
+    print(f"    transformers        {transformers.__version__}")
+    direct_url_text = md.distribution("transformers").read_text("direct_url.json")
+    if direct_url_text is None:
+        bad.append("transformers 缺少 direct_url.json，无法确认 VLA-Cache fork 来源")
+    else:
+        direct_url = json.loads(direct_url_text)
+        source_url = direct_url.get("url", "").rstrip("/").removesuffix(".git")
+        vcs_info = direct_url.get("vcs_info", {})
+        commit_id = vcs_info.get("commit_id")
+        if source_url != EXPECTED_TRANSFORMERS_URL or vcs_info.get("vcs") != "git":
+            bad.append(f"transformers 来源错误: {source_url or '未知'}")
+        elif commit_id != EXPECTED_TRANSFORMERS_COMMIT:
+            bad.append(f"transformers commit {commit_id} != {EXPECTED_TRANSFORMERS_COMMIT}")
+        else:
+            print(f"ok  transformers fork  {commit_id[:12]}")
+
+    update_source = inspect.getsource(DynamicCache.update)
+    if "cache_position" not in update_source or "index_copy_(" not in update_source:
+        bad.append(f"transformers {transformers.__version__} 缺少 VLA-Cache 的 DynamicCache 更新逻辑")
+    else:
+        print("ok  DynamicCache       VLA-Cache index_copy_ 更新逻辑")
 except Exception as e:
     bad.append(f"transformers: {e}")
 

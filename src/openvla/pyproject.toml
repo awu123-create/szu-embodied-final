@@ -47,7 +47,7 @@ dependencies = [
     "torch==2.2.0",
     "torchvision==0.17.0",
     "torchaudio==2.2.0",
-    "transformers @ git+https://github.com/siyuhsu/transformers.git@vla-cache-openvla",  # IMPORTANT: Use this fork for vla-cache support
+    "transformers @ git+https://github.com/siyuhsu/transformers.git@2302fce58afa3a4f8461625b1394f9e9c8a7f1ea",  # VLA-Cache fork, pinned for reproducibility
     "wandb",
     "scikit-image==0.25.0",
     "tensorflow==2.15.0",

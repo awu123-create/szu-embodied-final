@@ -28,7 +28,7 @@ CFG="$1"
 SUITE="$2"
 TRIALS="${3:-10}"
 if [ $# -ge 3 ]; then shift 3; else shift $#; fi
-EXTRA=("$@")
+EXTRA_TEXT="$*"
 
 CKPT="${CKPT:-checkpoints/openvla-7b-finetuned-libero-spatial}"
 
@@ -55,7 +55,7 @@ if ! bash "$ROOT/doctor.sh" >/tmp/doctor.log 2>&1; then
   exit 2
 fi
 
-cd "$ROOT/src/openvla"
+cd "$ROOT/src/openvla" || exit 1
 
 STAMP=$(date +%m%d_%H%M)
 NAME="${CFG}_${SUITE}_${TRIALS}t_${STAMP}"
@@ -64,29 +64,53 @@ mkdir -p "$ROOT/logs" "$ROOT/results"
 echo ">>> run: $NAME"
 echo ">>> python: $PY"
 echo ">>> checkpoint: $CKPT"
-echo ">>> use_vla_cache=$USE_CACHE  trials=$TRIALS  extra: ${EXTRA[*]:-无}"
+echo ">>> use_vla_cache=$USE_CACHE  trials=$TRIALS  extra: ${EXTRA_TEXT:-无}"
 
 START=$(date +%s)
 
-"$PY" experiments/robot/libero/run_libero_eval.py \
-  --pretrained_checkpoint "$CKPT" \
-  --task_suite_name "$SUITE" \
-  --num_trials_per_task "$TRIALS" \
-  --use_vla_cache "$USE_CACHE" \
-  --run_id_note "$NAME" \
-  "${EXTRA[@]}" \
-  2>&1 | tee "$ROOT/logs/${NAME}.log"
+CMD=(
+  "$PY" experiments/robot/libero/run_libero_eval.py
+  --pretrained_checkpoint "$CKPT"
+  --task_suite_name "$SUITE"
+  --num_trials_per_task "$TRIALS"
+  --use_vla_cache "$USE_CACHE"
+  --run_id_note "$NAME"
+)
+if [ $# -gt 0 ]; then
+  CMD+=("$@")
+fi
+"${CMD[@]}" 2>&1 | tee "$ROOT/logs/${NAME}.log"
 
+PIPE_STATUSES="${PIPESTATUS[*]}"
+PY_STATUS="${PIPE_STATUSES%% *}"
+TEE_STATUS="${PIPE_STATUSES#* }"
+LOG="$ROOT/logs/${NAME}.log"
 ELAPSED=$(( $(date +%s) - START ))
-RATE=$(grep "Current total success rate" "$ROOT/logs/${NAME}.log" | tail -1 | awk '{print $NF}')
-RATE="${RATE:-NA}"
 MINS=$(awk -v s="$ELAPSED" 'BEGIN{printf "%.1f", s/60}')
+
+# run_libero_eval.py 会在 episode 内捕获异常并继续返回 0，因此退出码和日志都要查。
+if [ "$PY_STATUS" -ne 0 ] || [ "$TEE_STATUS" -ne 0 ]; then
+  echo "✗ 评测进程失败: python=${PY_STATUS} tee=${TEE_STATUS}，日志: $LOG" >&2
+  [ "$PY_STATUS" -ne 0 ] && exit "$PY_STATUS"
+  exit "$TEE_STATUS"
+fi
+if grep -qE 'Caught exception:|Traceback \(most recent call last\)' "$LOG"; then
+  echo "✗ 评测日志包含异常，不记录为成功实验: $LOG" >&2
+  exit 1
+fi
+
+RATE=$(grep "Current total success rate" "$LOG" | tail -1 | awk '{print $NF}')
+RATE="${RATE:-NA}"
+if [ "$RATE" = "NA" ]; then
+  echo "✗ 日志缺少最终成功率，不记录为成功实验: $LOG" >&2
+  exit 1
+fi
 
 CSV="$ROOT/results/results.csv"
 [ -f "$CSV" ] || echo "time,config,suite,trials,success_rate,minutes,note" > "$CSV"
-echo "$(date +%F_%T),$CFG,$SUITE,$TRIALS,$RATE,$MINS,${EXTRA[*]:-}" >> "$CSV"
+echo "$(date +%F_%T),$CFG,$SUITE,$TRIALS,$RATE,$MINS,$EXTRA_TEXT" >> "$CSV"
 
 echo
 echo ">>> 成功率: $RATE   耗时: ${MINS} 分钟"
 echo ">>> 已追加到 $CSV"
-echo ">>> 收工前记得: git add results logs && git commit -m 'eval: $NAME' && git push"
+echo ">>> 检查日志与 diff 后，再提交并同步小体积实验结果"

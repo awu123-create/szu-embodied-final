@@ -15,6 +15,7 @@ MINICONDA="$ROOT/miniconda3"
 ENVDIR="$ROOT/envs/openvla"
 PY="$ENVDIR/bin/python"
 LIBERO="$ROOT/LIBERO"
+LIBERO_COMMIT="8f1084e3132a39270c3a13ebe37270a43ece2a01"
 OPENVLA="$ROOT/src/openvla"
 export PYTHONNOUSERSITE=1
 export PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -57,7 +58,7 @@ step "3. torch 2.2.0"
 
 # ------------------------------------------------------------------ 4. openvla
 # 这一条会装 tensorflow 2.15.0 / tensorflow-datasets 4.9.3 / dlimp /
-# peft 0.11.1 / timm 0.9.10 / transformers@vla-cache-openvla（fork，必须装对）
+# peft 0.11.1 / timm 0.9.10 / VLA-Cache 的 transformers fork（固定 commit，必须装对）
 step "4. openvla 依赖（最慢的一步）"
 cd "$OPENVLA"
 "$PY" -m pip install -e .
@@ -77,7 +78,15 @@ step "5. robosuite / mujoco / bddl / LIBERO"
 if [ -d "$LIBERO/.git" ]; then
   echo "已存在 $LIBERO"
 else
-  git clone --depth 1 https://github.com/Lifelong-Robot-Learning/LIBERO.git "$LIBERO"
+  # 直接 fetch 固定 commit；不要跟随 master，避免同一脚本日后装出不同环境。
+  git init "$LIBERO"
+  git -C "$LIBERO" remote add origin https://github.com/Lifelong-Robot-Learning/LIBERO.git
+  git -C "$LIBERO" fetch --depth 1 origin "$LIBERO_COMMIT"
+  git -C "$LIBERO" checkout --detach FETCH_HEAD
+fi
+if [ "$(git -C "$LIBERO" rev-parse HEAD)" != "$LIBERO_COMMIT" ]; then
+  echo "✗ LIBERO 版本不是 $LIBERO_COMMIT，请先备份或移走 $LIBERO 后重跑" >&2
+  exit 1
 fi
 # LIBERO 的 setup.py 是 install_requires=[]，装它不会动任何版本
 "$PY" -m pip install -q -e "$LIBERO"
