@@ -65,6 +65,13 @@ fi
 step "5. 恢复 openvla 的版本 pin"
 "$PY" -m pip install -e "$OPENVLA"
 
-# ---------------------------------------------------------------- 6. 自检
-step "6. 自检"
+# ---------------------------------------------------------------- 6. 钉版本
+# tensorflow_datasets 会拉 tensorflow-metadata 1.21，那个版本的 pb2 是 protoc 5
+# 生成的（import google.protobuf.runtime_version），而 tf 2.15 只允许 protobuf<5，
+# 结果是 import dlimp 就报 ImportError。降到 1.14 的 pb2 就正常。
+step "6. 钉住 protobuf 生态（tf 2.15 与新版 tensorflow-metadata 不兼容）"
+"$PY" -m pip install -q "tensorflow-metadata==1.14.0" "protobuf==4.25.9" "tensorboard==2.15.2"
+
+# ---------------------------------------------------------------- 7. 自检
+step "7. 自检"
 bash "$ROOT/doctor.sh"

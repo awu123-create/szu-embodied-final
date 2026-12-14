@@ -54,7 +54,8 @@ try:
 except Exception as e:
     bad.append(f"transformers: {e}")
 
-for mod in ("draccus", "peft", "timm", "tensorflow", "robosuite", "bddl", "skimage", "imageio"):
+for mod in ("draccus", "peft", "timm", "tensorflow", "tensorflow_datasets", "dlimp",
+            "robosuite", "bddl", "skimage", "imageio"):
     try:
         m = __import__(mod)
         ver = getattr(m, "__version__", "")
