@@ -1,3 +1,9 @@
+# 环境与外部仓库（重建靠 setup.sh，不入库）
+miniconda3/
+envs/
+LIBERO/
+hf_cache/
+
 # 模型权重与数据（15 GB 级，绝不入库）
 checkpoints/
 *.safetensors
