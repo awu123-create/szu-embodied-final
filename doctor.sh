@@ -23,44 +23,55 @@ export LIBERO_CONFIG_PATH="$ROOT/.libero"
 import inspect, os, sys
 
 root = sys.argv[1]
+
+import importlib.metadata as md
+
 bad, warn = [], []
 
-def ver(mod):
+def importable(mod):
     try:
-        m = __import__(mod)
+        __import__(mod)
+        return True
     except Exception as e:
         bad.append(f"{mod}: {e}")
-        return None
-    return getattr(m, "__version__", "?")
+        return False
 
 print(f"interpreter  {sys.executable}")
 if not sys.executable.startswith(os.path.join(root, "envs")):
     bad.append(f"解释器不是 {root}/envs/openvla 里的 python")
 
-# 需要精确匹配的版本：都是踩过坑的位置，见 setup.sh 注释
+# 需要精确匹配的版本。发行包名和模块名不一致的，这里用发行包名
+# （tensorflow-metadata / bddl 都没有 __version__ 属性，必须查元数据）。
 expect = {
     "torch": "2.2.0",
+    "torchvision": "0.17.0",
     "tensorflow": "2.15.0",
     "tensorboard": "2.15.2",
-    "tensorflow_metadata": "1.17.0",
+    "tensorflow-datasets": "4.9.3",
+    "tensorflow-metadata": "1.17.0",
     "protobuf": "4.21.6",
     "numpy": "1.26.4",
+    "numba": "0.59.1",
+    "future": "0.18.2",
     "robosuite": "1.4.1",
     "mujoco": "3.9.0",
     "bddl": "1.0.1",
-    "numba": "0.59.1",
-    "future": "0.18.2",
+    "peft": "0.11.1",
+    "timm": "0.9.10",
 }
-for mod, want in expect.items():
-    got = "4.21.6" if mod == "protobuf" else ver(mod)
-    if mod == "torch" and got:
-        got = got.split("+")[0]   # PyPI 的 Linux wheel 是 2.2.0+cu121
-    if got is None:
+for dist, want in expect.items():
+    try:
+        got = md.version(dist)
+    except md.PackageNotFoundError:
+        print(f"BAD {dist:<22}未安装")
+        bad.append(f"{dist} 未安装")
         continue
-    flag = "ok " if got == want else "! "
-    print(f"{flag}{mod:<22}{got}")
+    if dist == "torch":
+        got = got.split("+")[0]        # PyPI 的 Linux wheel 是 2.2.0+cu121
+    flag = "ok  " if got == want else "BAD "
+    print(f"{flag}{dist:<22}{got}")
     if got != want:
-        bad.append(f"{mod} {got} != {want}")
+        bad.append(f"{dist} {got} != {want}")
 
 try:
     import torch
@@ -68,11 +79,11 @@ try:
         bad.append("CUDA 不可用")
     else:
         cap = torch.cuda.get_device_capability(0)
-        print(f"ok gpu                  {torch.cuda.get_device_name(0)} sm_{cap[0]}{cap[1]}")
+        print(f"ok  gpu                  {torch.cuda.get_device_name(0)} sm_{cap[0]}{cap[1]}")
         if not torch.cuda.is_bf16_supported():
             bad.append(f"GPU 不支持 bf16（算力 {cap}，需要 sm_80+）")
-except Exception:
-    pass
+except Exception as e:
+    bad.append(f"torch cuda: {e}")
 
 # VLA-Cache 的缓存逻辑改在 fork 版 transformers 的 DynamicCache 里，
 # 装成官方版不会报错，只会静默失效 —— 所以必须查源码。
@@ -85,20 +96,22 @@ try:
 except Exception as e:
     bad.append(f"transformers: {e}")
 
-for mod in ("draccus", "peft", "timm", "tensorflow_datasets", "dlimp", "wandb",
-            "skimage", "imageio", "h5py"):
-    v = ver(mod)
-    if v is not None:
-        print(f"ok {mod:<22}{v}")
+for mod in ("draccus", "peft", "timm", "tensorflow_datasets", "dlimp",
+            "wandb", "skimage", "imageio", "h5py"):
+    if importable(mod):
+        print(f"ok  import {mod}")
 
+# libero 的 import 会读 config.yaml，缺文件时会弹交互提示，所以先查文件再 import
 libero = os.path.join(root, "LIBERO")
+cfg = os.path.join(root, ".libero", "config.yaml")
 if not os.path.isdir(libero):
     bad.append(f"缺少 LIBERO 目录 {libero}")
-cfg = os.path.join(root, ".libero", "config.yaml")
-if not os.path.isfile(cfg):
+elif not os.path.isfile(cfg):
     bad.append(f"缺少 LIBERO 配置 {cfg}（跑 setup.sh 第 7 步，或设 LIBERO_CONFIG_PATH）")
 else:
-    print(f"ok LIBERO_CONFIG_PATH  {os.environ.get('LIBERO_CONFIG_PATH', '未设置')}")
+    print(f"ok  LIBERO_CONFIG_PATH {os.environ.get('LIBERO_CONFIG_PATH', '未设置')}")
+    if importable("libero.libero"):
+        print("ok  import libero.libero")
 
 ckpt = os.path.join(root, "src/openvla/checkpoints/openvla-7b-finetuned-libero-spatial")
 if os.path.isdir(ckpt):
