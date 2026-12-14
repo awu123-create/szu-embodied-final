@@ -10,6 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 export PYTHONNOUSERSITE=1
 export PATH="$ROOT/envs/openvla/bin:$PATH"
 export PYTHONPATH="$ROOT/LIBERO"   # 不继承外部 PYTHONPATH，防止 pyenv/系统包混进来
+export LIBERO_CONFIG_PATH="$ROOT/.libero"
 export HF_HOME="$ROOT/hf_cache"
 export TOKENIZERS_PARALLELISM=false
 

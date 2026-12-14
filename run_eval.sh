@@ -42,6 +42,7 @@ esac
 # 环境隔离：只用环境里的包，LIBERO 走 PYTHONPATH，HF 缓存留在仓库内
 export PYTHONNOUSERSITE=1
 export PYTHONPATH="$ROOT/LIBERO"   # 不继承外部 PYTHONPATH，防止 pyenv/系统包混进来
+export LIBERO_CONFIG_PATH="$ROOT/.libero"
 export HF_HOME="$ROOT/hf_cache"
 export TOKENIZERS_PARALLELISM=false
 export MUJOCO_GL="${MUJOCO_GL:-egl}"

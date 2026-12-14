@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# 一键重建整套运行环境（幂等，可以反复跑）
+# 一键重建 VLA-Cache 的 OpenVLA 评测环境（幂等，可反复跑）
 #
-#   bash setup.sh          # 装/修环境
+#   bash setup.sh
 #
-# 设计原则：所有路径都从本脚本位置推导，所有 pip 调用都带绝对路径的 python，
-# 不依赖 conda activate、不依赖 ~/.zshrc、不依赖 pyenv。换机器/环境丢了重跑一次即可。
+# 所有路径从脚本位置推导，所有 pip 调用用绝对路径的 python，
+# 不依赖 conda activate / ~/.zshrc / pyenv。
+#
+# 每个 pin 的依据见文末注释；不要随手改版本，改之前先读注释。
 
 set -euo pipefail
 
@@ -14,64 +16,88 @@ ENVDIR="$ROOT/envs/openvla"
 PY="$ENVDIR/bin/python"
 LIBERO="$ROOT/LIBERO"
 OPENVLA="$ROOT/src/openvla"
-
 export PYTHONNOUSERSITE=1
 export PIP_DISABLE_PIP_VERSION_CHECK=1
+export LIBERO_CONFIG_PATH="$ROOT/.libero"
 
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 
-step "0. 路径确认"
-echo "ROOT      $ROOT"
+step "0. 路径与磁盘"
+echo "ROOT  $ROOT"
 df -h "$ROOT" | tail -1
 
-# ---------------------------------------------------------------- 1. miniconda
+# ------------------------------------------------------------------ 1. miniconda
 step "1. miniconda"
 if [ -x "$MINICONDA/bin/conda" ]; then
-  echo "已存在: $MINICONDA"
+  echo "已存在 $MINICONDA"
 else
-  echo "安装到 $MINICONDA"
   wget -q -O /tmp/miniconda.sh https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
   bash /tmp/miniconda.sh -b -p "$MINICONDA"
 fi
 
-# ---------------------------------------------------------------- 2. conda env
-step "2. python 3.10 环境"
+# ------------------------------------------------------------------ 2. python 3.10
+step "2. python 3.10"
 if [ -x "$PY" ] && "$PY" -c 'import sys; assert sys.version_info[:2] == (3, 10)' 2>/dev/null; then
-  echo "已存在: $ENVDIR"
+  echo "已存在 $ENVDIR"
 else
   "$MINICONDA/bin/conda" create -p "$ENVDIR" python=3.10 -y
 fi
 "$PY" -m pip install -q --upgrade pip setuptools wheel
 
-# ---------------------------------------------------------------- 3. openvla
-# pyproject.toml 里 pin 了 torch==2.2.0 / tensorflow==2.15.0 / peft==0.11.1 /
-# timm==0.9.10 / transformers@vla-cache-openvla，装这一条就够
-step "3. openvla 依赖（torch 2.2.0 + fork 版 transformers，几分钟）"
+# ------------------------------------------------------------------ 3. torch
+# openvla 的 pyproject 写 torch==2.2.0；PyPI 的 2.2.0 wheel 自带 cu121，A10 可用
+step "3. torch 2.2.0"
+"$PY" -m pip install -q "torch==2.2.0" "torchvision==0.17.0" "torchaudio==2.2.0"
+
+# ------------------------------------------------------------------ 4. openvla
+# 这一条会装 tensorflow 2.15.0 / tensorflow-datasets 4.9.3 / dlimp /
+# peft 0.11.1 / timm 0.9.10 / transformers@vla-cache-openvla（fork，必须装对）
+step "4. openvla 依赖（最慢的一步）"
 cd "$OPENVLA"
 "$PY" -m pip install -e .
 
-# ---------------------------------------------------------------- 4. LIBERO
-step "4. LIBERO"
+# ------------------------------------------------------------------ 5. protobuf 生态
+# 为什么这三条：tf 2.15 要 protobuf>=3.20.3,<5 且排除 4.21.0~4.21.5；
+# tfds 会拉 tensorflow-metadata 最新版(1.21)，那个包的 pb2 是 protoc 5 生成的
+# （import google.protobuf.runtime_version），protobuf 4.x 下直接 ImportError。
+# 1.17.0 的 wheel 里没有 runtime_version，且 py3.10 下要求 protobuf>=4.21.6,<4.22，
+# 而 4.21.6 同时满足 tf 2.15 与 wandb(<8,>4.21)。这条组合是可解的唯一窄缝。
+step "5. 钉 protobuf / tensorflow-metadata / tensorboard"
+"$PY" -m pip install -q "protobuf==4.21.6" "tensorflow-metadata==1.17.0" "tensorboard==2.15.2" "numpy==1.26.4"
+
+# ------------------------------------------------------------------ 6. LIBERO 依赖
+# 注意: 不装 LIBERO 自己的 requirements.txt —— 它 pin 了 torch 1.11 /
+# numpy 1.22.4 / transformers 4.21.1，会把上面的环境整个降级掉。
+# 只装 openvla 提供的 libero_requirements.txt（robosuite 1.4.1 等）。
+# mujoco 必须 <3.12：robosuite 1.4.1 的 get_joint_qpos_addr 在 MuJoCo>=3.12
+# 下该 assert 必失败（pybind11 3.1.0 改了 enum 比较），>=3.10 还另有 qM 变更。
+# 3.9.0 是 robosuite issue #831 里实测可用的版本。
+step "6. robosuite / mujoco / bddl / LIBERO"
+"$PY" -m pip install -q "robosuite==1.4.1" "mujoco==3.9.0" "bddl==1.0.1"
+"$PY" -m pip install -q -r "$OPENVLA/experiments/robot/libero/libero_requirements.txt"
+
 if [ -d "$LIBERO/.git" ]; then
-  echo "已存在: $LIBERO"
+  echo "已存在 $LIBERO"
 else
   git clone --depth 1 https://github.com/Lifelong-Robot-Learning/LIBERO.git "$LIBERO"
 fi
-"$PY" -m pip install -e "$LIBERO"
-"$PY" -m pip install -r "$OPENVLA/experiments/robot/libero/libero_requirements.txt"
+# LIBERO 的 setup.py 是 install_requires=[]，装它不会动任何版本
+"$PY" -m pip install -q -e "$LIBERO"
 
-# ---------------------------------------------------------------- 5. 压回版本
-# LIBERO 的依赖可能把 torch/numpy 顶上去，重装一次 openvla 把 pin 恢复
-step "5. 恢复 openvla 的版本 pin"
-"$PY" -m pip install -e "$OPENVLA"
+# ------------------------------------------------------------------ 7. LIBERO 配置
+# 不预写这个文件的话，第一次 import libero.libero 会弹交互提示问数据集路径，
+# 后台跑实验时直接卡死。LIBERO 支持用 LIBERO_CONFIG_PATH 指定配置目录。
+step "7. LIBERO 路径配置（消除交互提示）"
+mkdir -p "$LIBERO_CONFIG_PATH" "$LIBERO/libero/datasets"
+cat > "$LIBERO_CONFIG_PATH/config.yaml" <<EOF
+benchmark_root: $LIBERO/libero/libero
+bddl_files: $LIBERO/libero/libero/bddl_files
+init_states: $LIBERO/libero/libero/init_files
+datasets: $LIBERO/libero/datasets
+assets: $LIBERO/libero/libero/assets
+EOF
+cat "$LIBERO_CONFIG_PATH/config.yaml"
 
-# ---------------------------------------------------------------- 6. 钉版本
-# tensorflow_datasets 会拉 tensorflow-metadata 1.21，那个版本的 pb2 是 protoc 5
-# 生成的（import google.protobuf.runtime_version），而 tf 2.15 只允许 protobuf<5，
-# 结果是 import dlimp 就报 ImportError。降到 1.14 的 pb2 就正常。
-step "6. 钉住 protobuf 生态（tf 2.15 与新版 tensorflow-metadata 不兼容）"
-"$PY" -m pip install -q "tensorflow-metadata==1.14.0" "protobuf==4.25.9" "tensorboard==2.15.2"
-
-# ---------------------------------------------------------------- 7. 自检
-step "7. 自检"
+# ------------------------------------------------------------------ 8. 自检
+step "8. 自检"
 bash "$ROOT/doctor.sh"
