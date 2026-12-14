@@ -289,6 +289,9 @@ def eval_libero(cfg: GenerateConfig) -> None:
                 }
             )
 
+        # 主动释放当前任务的 EGL 上下文，避免解释器退出时重复清理。
+        env.close()
+
     # Save local log file
     log_file.close()
 
