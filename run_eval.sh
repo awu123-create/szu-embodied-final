@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # 一组评测 = 一条命令，结果自动进 results/results.csv
+# CSV 同时记录成功率、实际 episodes、整轮耗时、平均推理延迟、控制频率、
+# 峰值显存、seed、代码 commit、工作区状态和 MUJOCO_GL 渲染后端。
+# 延迟只统计 get_action；控制频率还包含图像预处理、动作后处理和 env.step。
+# 两者都不包含初始稳定等待、环境 reset 和视频保存。
 #
 # 用法（在任意目录下都能跑）:
 #   bash run_eval.sh <配置名> <suite> [trials] [额外的 draccus 参数...]
@@ -68,6 +72,19 @@ echo ">>> use_vla_cache=$USE_CACHE  trials=$TRIALS  extra: ${EXTRA_TEXT:-无}"
 
 START=$(date +%s)
 
+if GIT_COMMIT=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null); then
+  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    GIT_DIRTY=True
+  else
+    GIT_DIRTY=False
+  fi
+else
+  GIT_COMMIT=unknown
+  GIT_DIRTY=unknown
+fi
+
+echo ">>> git: $GIT_COMMIT (dirty=$GIT_DIRTY)  MUJOCO_GL=$MUJOCO_GL"
+
 CMD=(
   "$PY" experiments/robot/libero/run_libero_eval.py
   --pretrained_checkpoint "$CKPT"
@@ -106,11 +123,81 @@ if [ "$RATE" = "NA" ]; then
   exit 1
 fi
 
+METRICS=$(grep '^EVAL_METRICS ' "$LOG" | tail -1)
+if [ -z "$METRICS" ]; then
+  echo "✗ 日志缺少性能统计，不记录为成功实验: $LOG" >&2
+  exit 1
+fi
+metric_value() {
+  printf '%s\n' "$METRICS" | awk -v key="$1" '{for (i = 1; i <= NF; i++) {if ($i ~ ("^" key "=")) {sub(("^" key "="), "", $i); print $i; exit}}}'
+}
+EPISODES=$(metric_value episodes)
+INFERENCE_MS=$(metric_value inference_ms_mean)
+CONTROL_HZ=$(metric_value control_hz)
+PEAK_GPU_MIB=$(metric_value peak_gpu_mem_mib)
+SEED=$(metric_value seed)
+if [ -z "$EPISODES" ] || [ -z "$INFERENCE_MS" ] || [ -z "$CONTROL_HZ" ] || [ -z "$PEAK_GPU_MIB" ] || [ -z "$SEED" ]; then
+  echo "✗ 性能统计字段不完整，不记录为成功实验: $LOG" >&2
+  exit 1
+fi
+
 CSV="$ROOT/results/results.csv"
-[ -f "$CSV" ] || echo "time,config,suite,trials,success_rate,minutes,note" > "$CSV"
-echo "$(date +%F_%T),$CFG,$SUITE,$TRIALS,$RATE,$MINS,$EXTRA_TEXT" >> "$CSV"
+# 用 CSV 解析器处理额外参数中的逗号；旧版 7 列结果会保留并补齐空指标列。
+if ! "$PY" - "$CSV" "$(date +%F_%T)" "$CFG" "$SUITE" "$TRIALS" "$EPISODES" "$RATE" "$MINS" \
+  "$INFERENCE_MS" "$CONTROL_HZ" "$PEAK_GPU_MIB" "$SEED" "$GIT_COMMIT" "$GIT_DIRTY" "$MUJOCO_GL" "$EXTRA_TEXT" <<'PY'
+import csv
+import os
+import sys
+
+(
+    path, timestamp, config, suite, trials, episodes, success_rate, minutes,
+    inference_ms, control_hz, peak_gpu_mib, seed, git_commit, git_dirty,
+    mujoco_gl, note,
+) = sys.argv[1:]
+fields = [
+    "time", "config", "suite", "trials", "episodes", "success_rate", "minutes",
+    "inference_ms_mean", "control_hz", "peak_gpu_mem_mib", "seed", "git_commit",
+    "git_dirty", "mujoco_gl", "note",
+]
+old_fields = ["time", "config", "suite", "trials", "success_rate", "minutes", "note"]
+
+if os.path.exists(path) and os.path.getsize(path) > 0:
+    with open(path, newline="", encoding="utf-8") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames == old_fields:
+            old_rows = list(reader)
+            temp_path = path + ".tmp"
+            with open(temp_path, "w", newline="", encoding="utf-8") as target:
+                writer = csv.DictWriter(target, fieldnames=fields)
+                writer.writeheader()
+                for row in old_rows:
+                    # 旧版未给 note 加引号；逗号产生的额外列属于 note 原文。
+                    note_overflow = row.pop(None, None)
+                    if note_overflow:
+                        row["note"] = ",".join([row.get("note", ""), *note_overflow])
+                    writer.writerow({field: row.get(field, "") for field in fields})
+            os.replace(temp_path, path)
+        elif reader.fieldnames != fields:
+            raise SystemExit(f"无法识别已有 CSV 表头，未追加结果: {reader.fieldnames}")
+
+row = dict(zip(fields, [
+    timestamp, config, suite, trials, episodes, success_rate, minutes, inference_ms,
+    control_hz, peak_gpu_mib, seed, git_commit, git_dirty, mujoco_gl, note,
+]))
+with open(path, "a", newline="", encoding="utf-8") as target:
+    writer = csv.DictWriter(target, fieldnames=fields)
+    if os.path.getsize(path) == 0:
+        writer.writeheader()
+    writer.writerow(row)
+PY
+then
+  echo "✗ 写入结果 CSV 失败: $CSV" >&2
+  exit 1
+fi
 
 echo
-echo ">>> 成功率: $RATE   耗时: ${MINS} 分钟"
+echo ">>> 成功率: $RATE   耗时: ${MINS} 分钟   episodes: $EPISODES"
+echo ">>> 平均推理延迟: ${INFERENCE_MS} ms   控制频率: ${CONTROL_HZ} Hz   峰值显存: ${PEAK_GPU_MIB} MiB"
+echo ">>> seed=$SEED   commit=$GIT_COMMIT   dirty=$GIT_DIRTY   MUJOCO_GL=$MUJOCO_GL"
 echo ">>> 已追加到 $CSV"
 echo ">>> 检查日志与 diff 后，再提交并同步小体积实验结果"

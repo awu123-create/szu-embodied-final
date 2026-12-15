@@ -19,6 +19,7 @@ Usage:
 
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
@@ -26,6 +27,7 @@ from typing import Optional, Union
 import imageio
 import draccus
 import numpy as np
+import torch
 import tqdm
 from libero.libero import benchmark
 
@@ -120,6 +122,11 @@ def eval_libero(cfg: GenerateConfig) -> None:
     if cfg.model_family == "openvla":
         processor = get_processor(cfg)
 
+    # Measure peak memory from the loaded model plus all evaluation steps.
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
     # Initialize local logging
     run_id = f"EVAL-{cfg.task_suite_name}-{cfg.model_family}-{DATE_TIME}"
     if cfg.run_id_note is not None:
@@ -147,8 +154,11 @@ def eval_libero(cfg: GenerateConfig) -> None:
     # Get expected image dimensions
     resize_size = get_image_resize_size(cfg)
 
-    # Start evaluation
+    # Start evaluation. Latency covers get_action only; control time also covers
+    # observation preprocessing, action postprocessing, and env.step.
     total_episodes, total_successes = 0, 0
+    inference_latencies_ms = []
+    control_step_times_s = []
     for task_id in tqdm.tqdm(range(num_tasks_in_suite)):
         # Get task
         task = task_suite.get_task(task_id)
@@ -201,7 +211,9 @@ def eval_libero(cfg: GenerateConfig) -> None:
                         t += 1
                         continue
 
-                    # Get preprocessed image
+                    # Get preprocessed image. The control timer starts here so
+                    # control Hz reflects the whole active control step.
+                    control_start = time.perf_counter()
                     img = get_libero_image(obs, resize_size)
 
                     # Save previous image
@@ -224,7 +236,11 @@ def eval_libero(cfg: GenerateConfig) -> None:
                     }
 
 
-                    # Query model to get action
+                    # Query model to get action. Synchronize CUDA on both sides
+                    # so asynchronous GPU work is included in the latency.
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    inference_start = time.perf_counter()
                     action, last_caches, result_image = get_action(
                         cfg,
                         model,
@@ -233,6 +249,9 @@ def eval_libero(cfg: GenerateConfig) -> None:
                         processor=processor,
                         last_caches=last_caches,
                     )
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    inference_latencies_ms.append((time.perf_counter() - inference_start) * 1000)
                     replay_images_heatmap.append(result_image)
                     # imageio.imwrite(f"rollouts/live_image.png", result_image)
 
@@ -246,6 +265,7 @@ def eval_libero(cfg: GenerateConfig) -> None:
 
                     # Execute action in environment
                     obs, reward, done, info = env.step(action.tolist())
+                    control_step_times_s.append(time.perf_counter() - control_start)
                     if done:
                         task_successes += 1
                         total_successes += 1
@@ -292,6 +312,30 @@ def eval_libero(cfg: GenerateConfig) -> None:
         # 主动释放当前任务的 EGL 上下文，避免解释器退出时重复清理。
         env.close()
 
+    mean_inference_ms = (
+        sum(inference_latencies_ms) / len(inference_latencies_ms) if inference_latencies_ms else float("nan")
+    )
+    total_control_time_s = sum(control_step_times_s)
+    control_hz = len(control_step_times_s) / total_control_time_s if total_control_time_s > 0 else float("nan")
+    peak_gpu_mem_mib = (
+        torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else None
+    )
+    peak_gpu_mem_text = f"{peak_gpu_mem_mib:.1f}" if peak_gpu_mem_mib is not None else "NA"
+    metrics_line = (
+        f"EVAL_METRICS episodes={total_episodes} model_queries={len(inference_latencies_ms)} "
+        f"inference_ms_mean={mean_inference_ms:.3f} control_hz={control_hz:.4f} "
+        f"peak_gpu_mem_mib={peak_gpu_mem_text} seed={cfg.seed}"
+    )
+    performance_summary = (
+        "Performance summary (active control steps; excludes stabilization waits, resets, and video saving):\n"
+        f"Mean model inference latency: {mean_inference_ms:.3f} ms\n"
+        f"Control frequency: {control_hz:.4f} Hz\n"
+        f"Peak GPU memory allocated (including loaded model): {peak_gpu_mem_text} MiB\n"
+        f"{metrics_line}"
+    )
+    print(performance_summary)
+    log_file.write(performance_summary + "\n")
+
     # Save local log file
     log_file.close()
 
@@ -301,6 +345,9 @@ def eval_libero(cfg: GenerateConfig) -> None:
             {
                 "success_rate/total": float(total_successes) / float(total_episodes),
                 "num_episodes/total": total_episodes,
+                "inference_latency_ms/mean": mean_inference_ms,
+                "control_frequency/hz": control_hz,
+                "peak_gpu_memory/mib": peak_gpu_mem_mib,
             }
         )
         wandb.save(local_log_filepath)
