@@ -15,10 +15,11 @@ checkpoints/
 .cache/
 datasets/libero/
 
-# 实验过程产生的媒体（体积大，结果用 csv 记录即可）
+# 实验过程产生的媒体与诊断数据（体积大，结果用 csv/jsonl 记录）
 experiments/logs/**/*.mp4
 experiments/logs/**/*.png
 experiments/logs/**/*.jpg
+diagnostics/
 assests/tmp/
 
 # wandb
