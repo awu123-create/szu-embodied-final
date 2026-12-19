@@ -67,6 +67,18 @@ def parse_args(argv=None):
         default=10,
         help="Number of initial active control steps without cache reuse",
     )
+    parser.add_argument(
+        "--use_reuse_lifetime_gate",
+        type=parse_bool,
+        default=False,
+        help="Enable reuse-lifetime gate (requires --use_vla_cache True)",
+    )
+    parser.add_argument(
+        "--max_reuse_steps",
+        type=int,
+        default=10,
+        help="Maximum consecutive reuses before forcing recomputation",
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--pretrained_checkpoint", default=str(DEFAULT_CHECKPOINT))
     return parser.parse_args(argv)
@@ -143,6 +155,10 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
         raise ValueError("--use_cold_start_gate requires --use_vla_cache True")
     if args.use_cold_start_gate and args.cold_start_steps < 0:
         raise ValueError("--cold_start_steps must be >= 0")
+    if args.use_reuse_lifetime_gate and not args.use_vla_cache:
+        raise ValueError("--use_reuse_lifetime_gate requires --use_vla_cache True")
+    if args.use_reuse_lifetime_gate and args.max_reuse_steps < 1:
+        raise ValueError("--max_reuse_steps must be >= 1")
 
     mode = "vla_cache" if args.use_vla_cache else "baseline"
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -170,6 +186,8 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
         "use_vla_cache": args.use_vla_cache,
         "use_cold_start_gate": args.use_cold_start_gate,
         "cold_start_steps": args.cold_start_steps,
+        "use_reuse_lifetime_gate": args.use_reuse_lifetime_gate,
+        "max_reuse_steps": args.max_reuse_steps,
         "checkpoint": args.pretrained_checkpoint,
         "center_crop": True,
         "num_steps_wait": 10,
@@ -203,6 +221,8 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
             use_vla_cache=args.use_vla_cache,
             use_cold_start_gate=args.use_cold_start_gate,
             cold_start_steps=args.cold_start_steps,
+            use_reuse_lifetime_gate=args.use_reuse_lifetime_gate,
+            max_reuse_steps=args.max_reuse_steps,
             pretrained_checkpoint=str(checkpoint_path),
             task_suite_name="libero_spatial",
             num_trials_per_task=1,
@@ -342,8 +362,7 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
                 obs, reward, done, info = env.step(action.tolist())
 
                 stable_ids = capture.get("stable_patch_ids")
-                reusable_ids = capture.get("reusable_patch_ids")
-                reusable_count = len(reusable_ids) if reusable_ids is not None else 0
+                base_reusable_ids = capture.get("reusable_patch_ids")
                 language_model = model.language_model
                 proportion_attn_var = getattr(language_model.config, "proportion_attn_var", None)
                 if proportion_attn_var is None:
@@ -367,10 +386,31 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
                     configured_token_ids = [int(v) for v in configured_mask.detach().cpu().tolist()]
                 else:
                     configured_token_ids = [int(v) for v in configured_mask]
-                if reusable_ids is not None and configured_token_ids is not None:
-                    expected_token_ids = [pid + 1 for pid in reusable_ids]
-                    if configured_token_ids != expected_token_ids:
-                        raise RuntimeError("Observed reusable patches do not match the model's configured token mask")
+                if configured_token_ids is not None:
+                    reusable_ids = sorted(token_id - 1 for token_id in configured_token_ids)
+                else:
+                    reusable_ids = None
+                reusable_count = len(reusable_ids) if reusable_ids is not None else 0
+                if base_reusable_ids is not None and configured_token_ids is not None:
+                    if not set(configured_token_ids) <= {pid + 1 for pid in base_reusable_ids}:
+                        raise RuntimeError(
+                            "Configured token mask is not a subset of the observed reusable patches"
+                        )
+                if base_reusable_ids is not None:
+                    configured_patch_ids = set(reusable_ids) if reusable_ids is not None else set()
+                    lifetime_filtered_ids = sorted(set(base_reusable_ids) - configured_patch_ids)
+                else:
+                    lifetime_filtered_ids = None
+                cache_state = last_caches.get("cache_validity_state") if isinstance(last_caches, dict) else None
+                if cache_state is not None and hasattr(cache_state, "reuse_age"):
+                    reuse_age_values = [int(v) for v in cache_state.reuse_age.tolist()]
+                    max_reuse_age = max(reuse_age_values) if reuse_age_values else 0
+                    nonzero_reuse_age = {
+                        str(pid): age for pid, age in enumerate(reuse_age_values) if age > 0
+                    }
+                else:
+                    max_reuse_age = None
+                    nonzero_reuse_age = None
                 step_record = {
                     "step": active_steps,
                     "simulation_step": t,
@@ -387,12 +427,20 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
                             and cfg.use_cold_start_gate
                             and active_steps < cfg.cold_start_steps
                         ),
+                        "use_reuse_lifetime_gate": bool(cfg.use_reuse_lifetime_gate),
+                        "max_reuse_steps": int(cfg.max_reuse_steps),
                         "stable_patch_count": len(stable_ids) if stable_ids is not None else 0,
+                        "base_reusable_patch_count": len(base_reusable_ids) if base_reusable_ids is not None else 0,
+                        "base_reusable_patch_ids": base_reusable_ids,
+                        "lifetime_filtered_patch_count": len(lifetime_filtered_ids) if lifetime_filtered_ids is not None else 0,
+                        "lifetime_filtered_patch_ids": lifetime_filtered_ids,
                         "selected_reusable_patch_count": reusable_count,
                         "selected_reusable_ratio": reusable_count / VISION_TOKENS,
                         "stable_patch_ids": stable_ids,
                         "selected_reusable_patch_ids": reusable_ids,
                         "configured_reusable_token_ids": configured_token_ids,
+                        "max_reuse_age": max_reuse_age,
+                        "reuse_age_nonzero": nonzero_reuse_age,
                         "layer_reuse_proportions": layer_reuse_proportions,
                         "pruning_layer_indices": pruning_layer_indices,
                         "stable_top_k": capture.get("stable_top_k"),

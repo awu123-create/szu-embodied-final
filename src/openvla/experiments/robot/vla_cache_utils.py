@@ -28,6 +28,66 @@ class CacheValidityState:
     )
 
 
+def get_pruning_locs(language_model):
+    """Return the fork's sorted pruning layer indices."""
+    decoder = (
+        language_model.get_decoder()
+        if hasattr(language_model, "get_decoder")
+        else getattr(language_model, "model", None)
+    )
+    pruning_loc = getattr(decoder, "pruning_loc", None) if decoder is not None else None
+    if pruning_loc is None:
+        pruning_loc = getattr(language_model, "pruning_loc", None)
+    if not pruning_loc:
+        raise RuntimeError(
+            "Could not find pruning_loc on the VLA language model; "
+            "the VLA-Cache transformers fork is required."
+        )
+    return sorted(int(layer_idx) for layer_idx in pruning_loc)
+
+
+def filter_reusable_by_lifetime(token_indices, state, max_reuse_steps):
+    """Exclude candidates whose consecutive actual-reuse age reached the limit."""
+    return [
+        int(token_idx)
+        for token_idx in token_indices
+        if int(state.reuse_age[int(token_idx) - 1]) < max_reuse_steps
+    ]
+
+
+def get_skipped_prefix_len(num_candidates, layer_reuse_proportions, pruning_locs):
+    """Mirror the fork pruning loop and return the skipped prefix length.
+
+    The fork only ever skips prefixes of the sorted reusable-token list, and only
+    accepts a layer's prefix when its length does not shrink relative to the last
+    accepted prefix. This helper reproduces that logic outside the model forward.
+    """
+    if num_candidates <= 0:
+        return 0
+
+    last_selected_len = None
+    for layer_idx in sorted(int(layer_idx) for layer_idx in pruning_locs):
+        value = layer_reuse_proportions[layer_idx]
+        proportion = float(value.item()) if hasattr(value, "item") else float(value)
+        top_k = max(1, int(proportion * num_candidates))
+        selected_len = min(top_k, num_candidates)
+        if last_selected_len is None or last_selected_len <= selected_len:
+            last_selected_len = selected_len
+    return last_selected_len if last_selected_len is not None else 0
+
+
+def update_reuse_age(state, reusable_token_ids, skipped_prefix_len):
+    """Increment age for actually skipped tokens and reset all other patches."""
+    previous_age = state.reuse_age.clone()
+    state.reuse_age.zero_()
+    if skipped_prefix_len <= 0:
+        return
+
+    patch_ids = [int(token_idx) - 1 for token_idx in reusable_token_ids[:skipped_prefix_len]]
+    index = torch.tensor(patch_ids, dtype=torch.long, device=previous_age.device)
+    state.reuse_age[index] = previous_age[index] + 1
+
+
 @torch.no_grad()
 def get_layer_mask_schedule(multihead_attention, apply_weighted_growth=True, growth_factor=0.55):
     """

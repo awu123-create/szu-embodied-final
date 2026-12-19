@@ -22,9 +22,13 @@ from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, Pr
 
 from .vla_cache_utils import (
     CacheValidityState,
+    filter_reusable_by_lifetime,
     find_static_patches,
     get_layer_mask_schedule,
+    get_pruning_locs,
+    get_skipped_prefix_len,
     task_relevant_selection,
+    update_reuse_age,
 )
 
 from transformers import DynamicCache
@@ -375,14 +379,12 @@ def process_image(image, crop_scale=0.9, batch_size=1):
 
 def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_key, center_crop=False, last_caches=None):
     """Generates an action with the VLA policy."""
-    if cfg.use_vla_cache and (
-        cfg.use_attention_memory_gate or cfg.use_reuse_lifetime_gate
-    ):
-        raise NotImplementedError(
-            "Attention-memory and reuse-lifetime gates are not implemented yet."
-        )
+    if cfg.use_vla_cache and cfg.use_attention_memory_gate:
+        raise NotImplementedError("Attention-memory gate is not implemented yet.")
     if cfg.use_vla_cache and cfg.use_cold_start_gate and cfg.cold_start_steps < 0:
         raise ValueError("cold_start_steps must be >= 0")
+    if cfg.use_vla_cache and cfg.use_reuse_lifetime_gate and cfg.max_reuse_steps < 1:
+        raise ValueError("max_reuse_steps must be >= 1")
 
     image = Image.fromarray(obs["full_image"])
     image = image.convert("RGB")
@@ -430,11 +432,34 @@ def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_k
                     prev_attn, image, stable_patches
                 )
 
-                # Step 3: Merge remaining static token indices and update model config
-                mask_indices = torch.tensor(remaining_static_tokens_indices, device=DEVICE) if remaining_static_tokens_indices else None
+                if cfg.use_reuse_lifetime_gate:
+                    remaining_static_tokens_indices = filter_reusable_by_lifetime(
+                        remaining_static_tokens_indices,
+                        cache_state,
+                        cfg.max_reuse_steps,
+                    )
 
-                vla.language_model.config.reusable_patches = mask_indices
-                vla.language_model.config.proportion_attn_var = get_layer_mask_schedule(prev_attn)
+                # Step 3: Merge remaining static token indices and update model config
+                if remaining_static_tokens_indices:
+                    mask_indices = torch.tensor(remaining_static_tokens_indices, device=DEVICE)
+                    layer_mask_schedule = get_layer_mask_schedule(prev_attn)
+
+                    vla.language_model.config.reusable_patches = mask_indices
+                    vla.language_model.config.proportion_attn_var = layer_mask_schedule
+
+                    if cfg.use_reuse_lifetime_gate:
+                        skipped_prefix_len = get_skipped_prefix_len(
+                            len(remaining_static_tokens_indices),
+                            layer_mask_schedule,
+                            get_pruning_locs(vla.language_model),
+                        )
+                        update_reuse_age(
+                            cache_state,
+                            remaining_static_tokens_indices,
+                            skipped_prefix_len,
+                        )
+                elif cfg.use_reuse_lifetime_gate:
+                    cache_state.reuse_age.zero_()
 
     else:
         print(">> VLA-Cache disabled")
