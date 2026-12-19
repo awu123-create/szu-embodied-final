@@ -60,6 +60,15 @@ class GenerateConfig:
 
     # Use VLA-Cache for faster inference
     use_vla_cache: bool = True
+
+    # Cache-validity gates (experiment switches; all False = original VLA-Cache)
+    use_cold_start_gate: bool = False                # Disable cache reuse for the first cold_start_steps active steps
+    cold_start_steps: int = 10                       # W
+    use_attention_memory_gate: bool = False          # Protect patches recently attended by text tokens
+    attention_memory_decay: float = 0.8              # gamma
+    attention_memory_threshold: float = 0.5          # tau
+    use_reuse_lifetime_gate: bool = False            # Force recompute after max_reuse_steps consecutive reuses
+    max_reuse_steps: int = 10                        # L
     
     #################################################################################################################
     # Model-specific parameters

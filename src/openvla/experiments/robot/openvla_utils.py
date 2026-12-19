@@ -20,7 +20,12 @@ from prismatic.extern.hf.configuration_prismatic import OpenVLAConfig
 from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
 
-from .vla_cache_utils import find_static_patches, task_relevant_selection, get_layer_mask_schedule
+from .vla_cache_utils import (
+    CacheValidityState,
+    find_static_patches,
+    get_layer_mask_schedule,
+    task_relevant_selection,
+)
 
 from transformers import DynamicCache
 
@@ -370,6 +375,15 @@ def process_image(image, crop_scale=0.9, batch_size=1):
 
 def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_key, center_crop=False, last_caches=None):
     """Generates an action with the VLA policy."""
+    if cfg.use_vla_cache and (
+        cfg.use_attention_memory_gate or cfg.use_reuse_lifetime_gate
+    ):
+        raise NotImplementedError(
+            "Attention-memory and reuse-lifetime gates are not implemented yet."
+        )
+    if cfg.use_vla_cache and cfg.use_cold_start_gate and cfg.cold_start_steps < 0:
+        raise ValueError("cold_start_steps must be >= 0")
+
     image = Image.fromarray(obs["full_image"])
     image = image.convert("RGB")
     
@@ -377,7 +391,19 @@ def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_k
     prev_image = Image.fromarray(obs["prev_image"])
     prompt_cache = last_caches['past_key_values'] if last_caches is not None else None
     prev_attn = last_caches['attentions'] if last_caches is not None else None
+    cache_state = None
+    if cfg.use_vla_cache:
+        cache_state = last_caches.get("cache_validity_state") if last_caches is not None else None
+        if cache_state is None:
+            cache_state = CacheValidityState()
+    cold_start_active = bool(
+        cfg.use_vla_cache
+        and cfg.use_cold_start_gate
+        and cache_state is not None
+        and cache_state.step_index < cfg.cold_start_steps
+    )
     mask_indices = None
+    vla.language_model.config.reusable_patches = None
     vla.language_model.config.proportion_attn_var = None
 
 
@@ -389,22 +415,26 @@ def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_k
         prev_image = process_image(prev_image)
 
     if cfg.use_vla_cache:
-        print(">> VLA-Cache inference mode")
-        # Step 1: Identify visually stable patches across frames
-        if prompt_cache is not None:
-            stable_patches = find_static_patches(image, prev_image, top_k=130)
+        if cold_start_active:
+            print(">> VLA-Cache inference mode (cold-start gate: full recompute)")
+            prompt_cache = None
+        else:
+            print(">> VLA-Cache inference mode")
+            # Step 1: Identify visually stable patches across frames
+            if prompt_cache is not None:
+                stable_patches = find_static_patches(image, prev_image, top_k=130)
 
-        # Step 2: Use prior attention to filter out task-relevant tokens
-        if prev_attn is not None:
-            result_image, remaining_static_tokens_indices = task_relevant_selection(
-                prev_attn, image, stable_patches
-            )
+            # Step 2: Use prior attention to filter out task-relevant tokens
+            if prev_attn is not None:
+                result_image, remaining_static_tokens_indices = task_relevant_selection(
+                    prev_attn, image, stable_patches
+                )
 
-            # Step 3: Merge remaining static token indices and update model config
-            mask_indices = torch.tensor(remaining_static_tokens_indices, device=DEVICE) if remaining_static_tokens_indices else None
+                # Step 3: Merge remaining static token indices and update model config
+                mask_indices = torch.tensor(remaining_static_tokens_indices, device=DEVICE) if remaining_static_tokens_indices else None
 
-            vla.language_model.config.reusable_patches = mask_indices
-            vla.language_model.config.proportion_attn_var = get_layer_mask_schedule(prev_attn)
+                vla.language_model.config.reusable_patches = mask_indices
+                vla.language_model.config.proportion_attn_var = get_layer_mask_schedule(prev_attn)
 
     else:
         print(">> VLA-Cache disabled")
@@ -428,6 +458,11 @@ def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_k
     # Get action.
     action, last_caches = vla.predict_action(**inputs, unnorm_key=unnorm_key, do_sample=False, return_dict_in_generate=True, 
                                                         output_attentions = True, past_key_values=prompt_cache)
+
+    # Carry per-episode gate state with the cache; last_caches=None resets it at episode start.
+    if cfg.use_vla_cache:
+        cache_state.step_index += 1
+        last_caches["cache_validity_state"] = cache_state
    
     result_image = np.array(result_image)
     return action, last_caches, result_image

@@ -55,6 +55,18 @@ def parse_args(argv=None):
     parser.add_argument("--task_id", type=int, required=True, help="Zero-based LIBERO task index")
     parser.add_argument("--episode_idx", type=int, required=True, help="Zero-based initial-state index")
     parser.add_argument("--use_vla_cache", type=parse_bool, required=True, help="True or False")
+    parser.add_argument(
+        "--use_cold_start_gate",
+        type=parse_bool,
+        default=False,
+        help="Enable cold-start gate (requires --use_vla_cache True)",
+    )
+    parser.add_argument(
+        "--cold_start_steps",
+        type=int,
+        default=10,
+        help="Number of initial active control steps without cache reuse",
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--pretrained_checkpoint", default=str(DEFAULT_CHECKPOINT))
     return parser.parse_args(argv)
@@ -127,6 +139,10 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
         raise ValueError("LIBERO-Spatial task_id must be in [0, 9]")
     if args.episode_idx < 0:
         raise ValueError("episode_idx must be non-negative")
+    if args.use_cold_start_gate and not args.use_vla_cache:
+        raise ValueError("--use_cold_start_gate requires --use_vla_cache True")
+    if args.use_cold_start_gate and args.cold_start_steps < 0:
+        raise ValueError("--cold_start_steps must be >= 0")
 
     mode = "vla_cache" if args.use_vla_cache else "baseline"
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -152,6 +168,8 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
         "episode_number_one_based": args.episode_idx + 1,
         "seed": args.seed,
         "use_vla_cache": args.use_vla_cache,
+        "use_cold_start_gate": args.use_cold_start_gate,
+        "cold_start_steps": args.cold_start_steps,
         "checkpoint": args.pretrained_checkpoint,
         "center_crop": True,
         "num_steps_wait": 10,
@@ -183,6 +201,8 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
     try:
         cfg = GenerateConfig(
             use_vla_cache=args.use_vla_cache,
+            use_cold_start_gate=args.use_cold_start_gate,
+            cold_start_steps=args.cold_start_steps,
             pretrained_checkpoint=str(checkpoint_path),
             task_suite_name="libero_spatial",
             num_trials_per_task=1,
@@ -360,6 +380,13 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
                     "cache": {
                         "enabled": bool(cfg.use_vla_cache),
                         "previous_cache_available": previous_cache_available,
+                        "use_cold_start_gate": bool(cfg.use_cold_start_gate),
+                        "cold_start_steps": int(cfg.cold_start_steps),
+                        "cold_start_active": bool(
+                            cfg.use_vla_cache
+                            and cfg.use_cold_start_gate
+                            and active_steps < cfg.cold_start_steps
+                        ),
                         "stable_patch_count": len(stable_ids) if stable_ids is not None else 0,
                         "selected_reusable_patch_count": reusable_count,
                         "selected_reusable_ratio": reusable_count / VISION_TOKENS,

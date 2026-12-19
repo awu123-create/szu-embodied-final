@@ -1,9 +1,31 @@
 import os
+from dataclasses import dataclass, field
+
 import cv2
 import numpy as np
 import torch
 from PIL import Image, ImageDraw
 from skimage.util import view_as_blocks
+
+
+VISION_PATCH_COUNT = 256
+
+
+@dataclass
+class CacheValidityState:
+    """Cross-step state for cache-validity gates (one instance per episode).
+
+    ``step_index`` is the zero-based index of the next active control step.
+    Per-patch vectors are indexed by patch id in the 16x16 visual grid.
+    """
+
+    step_index: int = 0
+    attention_memory: torch.Tensor = field(
+        default_factory=lambda: torch.zeros(VISION_PATCH_COUNT, dtype=torch.float32)
+    )
+    reuse_age: torch.Tensor = field(
+        default_factory=lambda: torch.zeros(VISION_PATCH_COUNT, dtype=torch.int32)
+    )
 
 
 @torch.no_grad()
