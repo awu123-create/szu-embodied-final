@@ -79,6 +79,24 @@ def parse_args(argv=None):
         default=10,
         help="Maximum consecutive reuses before forcing recomputation",
     )
+    parser.add_argument(
+        "--use_attention_memory_gate",
+        type=parse_bool,
+        default=False,
+        help="Enable cross-frame attention-memory gate (requires --use_vla_cache True)",
+    )
+    parser.add_argument(
+        "--attention_memory_decay",
+        type=float,
+        default=0.8,
+        help="Per-step decay gamma for the attention memory",
+    )
+    parser.add_argument(
+        "--attention_memory_threshold",
+        type=float,
+        default=0.5,
+        help="Protection threshold tau for the attention memory",
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--pretrained_checkpoint", default=str(DEFAULT_CHECKPOINT))
     return parser.parse_args(argv)
@@ -159,6 +177,12 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
         raise ValueError("--use_reuse_lifetime_gate requires --use_vla_cache True")
     if args.use_reuse_lifetime_gate and args.max_reuse_steps < 1:
         raise ValueError("--max_reuse_steps must be >= 1")
+    if args.use_attention_memory_gate and not args.use_vla_cache:
+        raise ValueError("--use_attention_memory_gate requires --use_vla_cache True")
+    if args.use_attention_memory_gate and not 0.0 <= args.attention_memory_decay <= 1.0:
+        raise ValueError("--attention_memory_decay must be in [0, 1]")
+    if args.use_attention_memory_gate and not 0.0 <= args.attention_memory_threshold <= 1.0:
+        raise ValueError("--attention_memory_threshold must be in [0, 1]")
 
     mode = "vla_cache" if args.use_vla_cache else "baseline"
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -188,6 +212,9 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
         "cold_start_steps": args.cold_start_steps,
         "use_reuse_lifetime_gate": args.use_reuse_lifetime_gate,
         "max_reuse_steps": args.max_reuse_steps,
+        "use_attention_memory_gate": args.use_attention_memory_gate,
+        "attention_memory_decay": args.attention_memory_decay,
+        "attention_memory_threshold": args.attention_memory_threshold,
         "checkpoint": args.pretrained_checkpoint,
         "center_crop": True,
         "num_steps_wait": 10,
@@ -223,6 +250,9 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
             cold_start_steps=args.cold_start_steps,
             use_reuse_lifetime_gate=args.use_reuse_lifetime_gate,
             max_reuse_steps=args.max_reuse_steps,
+            use_attention_memory_gate=args.use_attention_memory_gate,
+            attention_memory_decay=args.attention_memory_decay,
+            attention_memory_threshold=args.attention_memory_threshold,
             pretrained_checkpoint=str(checkpoint_path),
             task_suite_name="libero_spatial",
             num_trials_per_task=1,
@@ -391,17 +421,43 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
                 else:
                     reusable_ids = None
                 reusable_count = len(reusable_ids) if reusable_ids is not None else 0
-                if base_reusable_ids is not None and configured_token_ids is not None:
-                    if not set(configured_token_ids) <= {pid + 1 for pid in base_reusable_ids}:
-                        raise RuntimeError(
-                            "Configured token mask is not a subset of the observed reusable patches"
-                        )
+                cache_state = last_caches.get("cache_validity_state") if isinstance(last_caches, dict) else None
+                if cache_state is not None and hasattr(cache_state, "attention_memory"):
+                    attention_memory_values = [float(v) for v in cache_state.attention_memory.tolist()]
+                    max_attention_memory = max(attention_memory_values) if attention_memory_values else 0.0
+                    attention_memory_active_count = sum(
+                        1 for value in attention_memory_values
+                        if value >= cfg.attention_memory_threshold
+                    )
+                else:
+                    attention_memory_values = None
+                    max_attention_memory = None
+                    attention_memory_active_count = None
+                if (
+                    cfg.use_attention_memory_gate
+                    and base_reusable_ids is not None
+                    and attention_memory_values is not None
+                ):
+                    memory_protected_ids = [
+                        pid for pid in base_reusable_ids
+                        if attention_memory_values[pid] >= cfg.attention_memory_threshold
+                    ]
+                else:
+                    memory_protected_ids = None
                 if base_reusable_ids is not None:
+                    allowed_after_memory = set(base_reusable_ids)
+                    if memory_protected_ids is not None:
+                        allowed_after_memory -= set(memory_protected_ids)
+                    if configured_token_ids is not None:
+                        if not {token_id - 1 for token_id in configured_token_ids} <= allowed_after_memory:
+                            raise RuntimeError(
+                                "Configured token mask is not a subset of the base reusable patches "
+                                "after attention-memory filtering"
+                            )
                     configured_patch_ids = set(reusable_ids) if reusable_ids is not None else set()
-                    lifetime_filtered_ids = sorted(set(base_reusable_ids) - configured_patch_ids)
+                    lifetime_filtered_ids = sorted(allowed_after_memory - configured_patch_ids)
                 else:
                     lifetime_filtered_ids = None
-                cache_state = last_caches.get("cache_validity_state") if isinstance(last_caches, dict) else None
                 if cache_state is not None and hasattr(cache_state, "reuse_age"):
                     reuse_age_values = [int(v) for v in cache_state.reuse_age.tolist()]
                     max_reuse_age = max(reuse_age_values) if reuse_age_values else 0
@@ -429,6 +485,14 @@ def run(args, output_root=DEFAULT_OUTPUT_ROOT):
                         ),
                         "use_reuse_lifetime_gate": bool(cfg.use_reuse_lifetime_gate),
                         "max_reuse_steps": int(cfg.max_reuse_steps),
+                        "use_attention_memory_gate": bool(cfg.use_attention_memory_gate),
+                        "attention_memory_decay": float(cfg.attention_memory_decay),
+                        "attention_memory_threshold": float(cfg.attention_memory_threshold),
+                        "attention_memory_active_patch_count": attention_memory_active_count,
+                        "max_attention_memory": max_attention_memory,
+                        "attention_memory": attention_memory_values if cfg.use_attention_memory_gate else None,
+                        "memory_protected_patch_count": len(memory_protected_ids) if memory_protected_ids is not None else 0,
+                        "memory_protected_patch_ids": memory_protected_ids,
                         "stable_patch_count": len(stable_ids) if stable_ids is not None else 0,
                         "base_reusable_patch_count": len(base_reusable_ids) if base_reusable_ids is not None else 0,
                         "base_reusable_patch_ids": base_reusable_ids,

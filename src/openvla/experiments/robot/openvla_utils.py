@@ -22,12 +22,14 @@ from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, Pr
 
 from .vla_cache_utils import (
     CacheValidityState,
+    filter_reusable_by_attention_memory,
     filter_reusable_by_lifetime,
     find_static_patches,
     get_layer_mask_schedule,
     get_pruning_locs,
     get_skipped_prefix_len,
     task_relevant_selection,
+    update_attention_memory,
     update_reuse_age,
 )
 
@@ -380,7 +382,10 @@ def process_image(image, crop_scale=0.9, batch_size=1):
 def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_key, center_crop=False, last_caches=None):
     """Generates an action with the VLA policy."""
     if cfg.use_vla_cache and cfg.use_attention_memory_gate:
-        raise NotImplementedError("Attention-memory gate is not implemented yet.")
+        if not 0.0 <= cfg.attention_memory_decay <= 1.0:
+            raise ValueError("attention_memory_decay must be in [0, 1]")
+        if not 0.0 <= cfg.attention_memory_threshold <= 1.0:
+            raise ValueError("attention_memory_threshold must be in [0, 1]")
     if cfg.use_vla_cache and cfg.use_cold_start_gate and cfg.cold_start_steps < 0:
         raise ValueError("cold_start_steps must be >= 0")
     if cfg.use_vla_cache and cfg.use_reuse_lifetime_gate and cfg.max_reuse_steps < 1:
@@ -417,6 +422,12 @@ def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_k
         prev_image = process_image(prev_image)
 
     if cfg.use_vla_cache:
+        if cfg.use_attention_memory_gate and prev_attn is not None:
+            update_attention_memory(
+                cache_state,
+                prev_attn,
+                decay=cfg.attention_memory_decay,
+            )
         if cold_start_active:
             print(">> VLA-Cache inference mode (cold-start gate: full recompute)")
             prompt_cache = None
@@ -432,6 +443,12 @@ def get_vla_action(cfg, vla, processor, base_vla_name, obs, task_label, unnorm_k
                     prev_attn, image, stable_patches
                 )
 
+                if cfg.use_attention_memory_gate:
+                    remaining_static_tokens_indices = filter_reusable_by_attention_memory(
+                        remaining_static_tokens_indices,
+                        cache_state,
+                        cfg.attention_memory_threshold,
+                    )
                 if cfg.use_reuse_lifetime_gate:
                     remaining_static_tokens_indices = filter_reusable_by_lifetime(
                         remaining_static_tokens_indices,

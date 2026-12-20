@@ -55,6 +55,27 @@ def filter_reusable_by_lifetime(token_indices, state, max_reuse_steps):
     ]
 
 
+def update_attention_memory(state, multihead_attention, decay=0.8, top_k=120):
+    """Decay cross-step attention memory and mark the current attended top-k patches."""
+    state.attention_memory.mul_(decay)
+    attn_score = token_attention_merge(multihead_attention)
+    top_patch_ids = get_top_attention_patches(attn_score, top_k=top_k)
+    if top_patch_ids:
+        index = torch.tensor(
+            top_patch_ids, dtype=torch.long, device=state.attention_memory.device
+        )
+        state.attention_memory[index] = 1.0
+
+
+def filter_reusable_by_attention_memory(token_indices, state, threshold):
+    """Exclude candidates whose cross-step attention memory is still above threshold."""
+    return [
+        int(token_idx)
+        for token_idx in token_indices
+        if float(state.attention_memory[int(token_idx) - 1]) < threshold
+    ]
+
+
 def get_skipped_prefix_len(num_candidates, layer_reuse_proportions, pruning_locs):
     """Mirror the fork pruning loop and return the skipped prefix length.
 
